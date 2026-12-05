@@ -1,75 +1,131 @@
-# Forensic-Incident-Investigation-2022
-A Linux server was attacked and we were given a copy of the image and asked to investigate it. 
+# Forensic Incident Investigation (2022)
 
-## Overview
+**A Linux server was compromised on 22 March 2004, around 7 PM EST.** We were handed a disk image and asked what happened. Working only from that image, we rebuilt the timeline, recovered a deleted rootkit archive, took apart its 13 executables, and wrote up how to clean the box and keep it from happening again.
 
-On March 22nd 2004, around 7pm EST a Linux server was attacked. We received reports that there might have been a loss of integrity of files and confidential data leaked. Therefore, we were contacted to analyze the situation, and find out more about the possible attack. The affected system’s image had been copied and provided to us for our analysis.
+![Kali Linux](https://img.shields.io/badge/Kali%20Linux-557C94?style=flat-square&logo=kalilinux&logoColor=white)
+![The Sleuth Kit](https://img.shields.io/badge/The%20Sleuth%20Kit-333?style=flat-square)
+![log2timeline](https://img.shields.io/badge/log2timeline%20%2F%20plaso-333?style=flat-square)
+![foremost](https://img.shields.io/badge/foremost-333?style=flat-square)
 
-##	Conducting the Analysis:
+📄 **Full report:** [Forensic Investigation.pdf](Forensic%20Investigation.pdf)
 
-The Forensic Analysis of the given image file is divided into the following sections:
-* Using the VirtualBox shared folder utility to share the physical image with the Kali Workstation.
-* Extracting the partitions from the physical image and mounting it to our Workstation.
-* Timeline Analysis
-* File and Metadata Recovery
-* Analyzing recovered files
+---
 
+## What happened: the reconstructed attack
 
-### Using the VirtualBox shared folder utility to share the physical image with the Kali Workstation
-* Mounted the affected Linux image to our Kali Linux forensic kit.
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as Attacker
+    participant S as sshd (OpenSSH 2.x)
+    participant H as Linux server
+    participant X as External mailbox
 
+    A->>S: 18:45:54: SSH CRC32 compensation buffer overflow
+    A->>H: Port sweep from 33902 upward
+    A->>H: 18:57:14: connects on port 33902 (root shell)
+    A->>H: Downloads & runs lk.tgz rootkit
+    H->>H: Creates user + group "Jack"
+    H->>H: Stashes files in /dev/ida/.drag-on, /dev/ida/".. ", /dev/rpm
+    H->>H: Swaps in trojaned ps, netstat, top, ifconfig, ssh
+    H->>H: Starts linsniffer, which logs passwords to tcp.log
+    H->>X: Emails hostname, configs, CPU info ("computer" file)
+```
 
-### Extracting the partitions from the physical image and mounting it to our Workstation
-* Created and stored md5sum values and mounted the image with read-only, loop, and no exec parameters.
+## Investigation workflow
 
-### Timeline Analysis
+```mermaid
+flowchart TD
+    A[💽 Disk image of the<br/>compromised server] --> B[Share into Kali workstation<br/>VirtualBox shared folder]
+    B --> C[Hash with md5sum<br/>chain of custody]
+    C --> D[Extract partitions · mount<br/><code>ro, loop, noexec</code>]
+    D --> E[Timeline analysis<br/>log2timeline + /var/log/messages]
+    E --> F[Keyword list from<br/>suspicious entries]
+    F --> G[Keyword search →<br/>byte & block offsets]
+    G --> H[Sleuth Kit<br/>fsstat · blkstat · blkcat]
+    H --> I[Carve deleted files<br/>foremost]
+    I --> J[Block → inode<br/>blkcalc · ifind · istat]
+    J --> K[Recover by inode<br/>icat → gzip/tar]
+    K --> L[Name the file<br/>ffind → /lk.tgz]
+    L --> L2[MD5 lookup in NIST NSRL<br/>known-rootkit match]
+    L2 --> M[🧨 Rootkit unpacked to /last<br/>23 files, 13 executables]
+    M --> N[Behaviour analysis +<br/>recommendations]
+```
 
-* Used **log2timeline** tool to create detailed timeline of all events and checked messages under /var/log/messages for the date of attack.
-* Found some suspicious keywords and made a keyword list for further analysis.
+Mounting read-only, without exec, and checking hashes before and after keeps the evidence untouched and the findings defensible.
 
+## Toolkit
 
-### File and Metadata Recovery
-* Filtered our keywords from the script and fetched relevant results with their byte and block locations.
-* Used **The Sleuth Kit** to search for files and metadata.
-* fstat gave us block size, blkstat gave us block status and allocation status, and blkcat gave us info about the deleted file.
-* Used **foremost** to analyze and recover deleted files and folders.
-* Found the inode number for the gzip file's block number, and then used istat command to get statistical info about the inode number.
-* Used icat to recover the data using inode number.
+| Stage | Tools | What they gave us |
+|---|---|---|
+| Acquisition | `md5sum`, `mount -o ro,loop,noexec` | Verified, read-only copy of each partition |
+| Timeline | `log2timeline`, `/var/log/messages` | Every filesystem and log event around the attack, and the keywords to chase |
+| File system | `fsstat`, `blkstat`, `blkcat` | Block size, allocation status, contents of unallocated blocks |
+| Recovery | `foremost`, `ifind`, `istat`, `icat` | Deleted gzip archive carved and restored through its inode |
+| Identification | `ffind`, NSRL hash lookup | Original filename (`/lk.tgz`) and a match against NIST's known-software database |
 
-### Analyzing Recovered File
-* Used out.file and ffind commands to find the original filename.
-* Researched more to eventually find out the tar file. 
+## The rootkit
 
-* Manufacturer name = **Dark Bay Ltd.**, Product name = **Hacker's Handbook**
+The archive unpacked to `/last`: **23 files, 13 of them executables.** What each one does:
 
+```mermaid
+flowchart LR
+    I[install<br/>main dropper] --> HIDE & SNIFF & ACCESS & CLEAN
 
+    subgraph HIDE["Hide the intruder"]
+        h1[ifconfig<br/>hides promiscuous mode]
+        h2[ps · netstat · top<br/>trojaned replacements]
+    end
+    subgraph SNIFF["Steal credentials"]
+        s1[linsniffer → tcp.log]
+        s2[sense<br/>sorts out IMAP / Telnet / FTP passwords]
+        s3[lsattr<br/>launches mkxfs + linsniffer from<br/>/dev/ida/.drag-on]
+    end
+    subgraph ACCESS["Keep access"]
+        a1[ssh<br/>replacement binary]
+        a2[last.cgi · mkxfs<br/>likely backdoors]
+    end
+    subgraph CLEAN["Cover tracks"]
+        c1[cleaner<br/>scrubs logs]
+        c2[logclear<br/>rotates tcp.log, restarts sniffer]
+    end
+```
 
-## Detailed Analysis of the Rootkit
+| Binary | Role |
+|---|---|
+| `install` | Main script: creates directories, copies files, wires everything up |
+| `cleaner` | Scrubs logs, looks for `.tar` / `.gz` traces |
+| `ifconfig` | Replaces the system binary so promiscuous mode doesn't show |
+| `linsniffer` | Packet sniffer; captured passwords go to `tcp.log` |
+| `logclear` | Kills the sniffer, replaces `tcp.log`, starts it again |
+| `sense` | Parses sniffer output for IMAP, Telnet, and FTP credentials |
+| `lsattr` | Moves into `/dev/ida/.drag-on`, runs `mkxfs` and `linsniffer` |
+| `ssh` | Replacement SSH binary |
+| `ps`, `netstat`, `top` | Trojaned to hide the intruder's processes and connections |
+| `mkxfs`, `last.cgi` | Probable trojans / backdoors |
 
-The rootkit extracts to /last folder, which has total 23 files, out of which 13 are executables. The follow-ing is a list of the executables:
-* Cleaner: Cleans logs and checks for the logs containing various file types, mostly .tar, .gz, etc.
-* Ifconfig: This file replaces the original ifconfig file and doesn’t have Promiscuos mode set.
-* Install: This is the main script which handled everything in the attack from setting up di-rectories to copying information.
-* last.cgi : Possibly a trojan
-* Linsniffer: Sniffs for passwords redirected to tcp.log
-* Logclear: Kills the linsniffer process, removes tcp.log file and creates another one, runs linsniffer again to redirect it to tcp.log
-* lsattr: Goes to the /dev/ida/.drag-on directory and runs mkxfs and linsniffer
-* mkxfs: Probably a trojan
-* Netstat: Possibly a trojan
-* Ps: Possibly a trojan
-* sense : Scans linsniffer results, sorts them and checks for IMAP, Telnet, and FaP pass-words.
-* ssh: This one is an ssh file, probably kept for replacing the system one
-* top: Possibly a trojan
+Looking up the recovered archive's MD5 in NIST's NSRL database matched it to manufacturer **Dark Bay Ltd.**, product **Hacker's Handbook (v1999–2000)**.
 
+**Way in:** the SSH CRC32 compensation-attack buffer overflow, which affects old OpenSSH releases (around 2.2.0).
 
 ## Recommendations
 
-A few recommendations have been listed to implement on the system as soon as possible and prevent such attacks in the future:
-* Delete Files: The team should immediately disconnect the machine from the internet once booted up, and delete the suspected trojan files mentioned before and kill any processes that might pre-vent their deletion.
-* Restore Original Files: The original ipconfig, netstat files should be implemented and ports closed to block such attacks till scans complete.
-* System Scans: A full system scan should be carried to remove any unnecessary files.
-* Update OpenSSH: The sshd buffer-overflow attack is common with OpenSSH v2.0 and before. Its recommended to get it updated to fix the vulnerability.
-* Closing Ports: Unused ports should always be kept closed. Port scanning tools such as nmap should be used,
-* Vulnerability Scanners: Vulnerability Scanners like Nessus by Tenable check of weak points throughout the system and let know of any fixes needed.
-* IDS/IPS: Intrusion Detection Systems and Intrusion Prevention Systems should be installed to prevent such attacks.
-* SSH Security: ssh security should be increased so that any unauthorized user gets limited to none chances of getting into the system.
+```mermaid
+flowchart LR
+    subgraph NOW["Contain (now)"]
+        n1[Take the host offline]
+        n2[Kill rootkit processes,<br/>delete the trojans]
+        n3[Restore clean ifconfig,<br/>netstat, ps, top, ssh]
+    end
+    subgraph SOON["Fix (this week)"]
+        s1[Upgrade OpenSSH]
+        s2[Full system scan]
+        s3[Close unused ports<br/>verify with nmap]
+    end
+    subgraph LATER["Prevent (ongoing)"]
+        l1[Vulnerability scanning<br/>e.g. Nessus]
+        l2[IDS / IPS]
+        l3[Harden SSH access]
+    end
+    NOW --> SOON --> LATER
+```
